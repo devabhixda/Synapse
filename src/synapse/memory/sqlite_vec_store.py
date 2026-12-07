@@ -91,6 +91,10 @@ ListResults = list[list[OutputData]]
 StrList = list[str]
 
 
+# One entry per distinct filter; a store sees about one per namespace it holds.
+_CANDIDATE_CACHE_SIZE = 512
+
+
 def _serialize(vector: list[float]) -> bytes:
     return struct.pack(f"{len(vector)}f", *vector)
 
@@ -221,6 +225,13 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
         # SQLite file serialize regardless, so a lock costs no throughput and
         # saves reasoning about a pool.
         self._lock = threading.RLock()
+        # Rowids matching each filter, valid while ``_version()`` is unchanged.
+        # Mem0 filters every search, usually by a value every row in the store
+        # shares (its one namespace), and building the list reads each row's
+        # payload: 35-50 ms of a ~150 ms search on 73k rows, and the whole list
+        # then goes to the KNN as a constraint to check every hit against.
+        self._writes = 0
+        self._candidates: dict[str, tuple[tuple[int, int], list[int] | None]] = {}
 
         parent = os.path.dirname(os.path.abspath(path))
         if parent:
@@ -361,13 +372,34 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
             return ""
         return str(payload.get("text_lemmatized") or payload.get("data") or "")
 
+    def _version(self) -> tuple[int, int]:
+        """Changes whenever the items table may have: a write through this
+        store, or a commit by another connection, which SQLite reports to this
+        one through ``data_version``. Called under the lock."""
+        return self._writes, int(self._conn.execute("PRAGMA data_version").fetchone()[0])
+
     def _candidate_rowids(self, filters: dict[str, Any] | None) -> list[int] | None:
-        """Rowids matching ``filters``, or None when there is nothing to filter."""
+        """Rowids matching ``filters``, or None when nothing needs excluding.
+
+        None as well when every row matches, so a search filtered by the
+        store's one namespace runs as the plain KNN it amounts to.
+        """
         conditions, params = _build_filters(filters)
         if not conditions:
             return None
+        key = json.dumps(filters, sort_keys=True, default=str)
+        version = self._version()
+        cached = self._candidates.get(key)
+        if cached is not None and cached[0] == version:
+            return cached[1]
         sql = f"SELECT rowid FROM {self._items} WHERE " + " AND ".join(conditions)
-        return [int(r[0]) for r in self._conn.execute(sql, params).fetchall()]
+        rowids = [int(r[0]) for r in self._conn.execute(sql, params).fetchall()]
+        total = self._conn.execute(f"SELECT COUNT(*) FROM {self._items}").fetchone()[0]
+        found = None if len(rowids) == total else rowids
+        if len(self._candidates) >= _CANDIDATE_CACHE_SIZE:
+            self._candidates.clear()
+        self._candidates[key] = (version, found)
+        return found
 
     def _row_to_output(self, memory_id: str, payload: str, score: float | None) -> OutputData:
         return OutputData(id=memory_id, score=score, payload=json.loads(payload))
@@ -405,6 +437,7 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
             raise ValueError("sqlite_vec requires explicit ids")
 
         with self._lock, self._conn:
+            self._writes += 1
             for memory_id, vector, payload in zip(ids, vectors, payloads, strict=True):
                 blob = _serialize(vector)
                 # Reuse the existing rowid on re-insert. INSERT OR REPLACE
@@ -432,6 +465,7 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
         payload: dict[str, Any] | None = None,
     ) -> None:
         with self._lock, self._conn:
+            self._writes += 1
             rowid = self._rowid(str(vector_id))
             if rowid is None:
                 return
@@ -449,6 +483,7 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
 
     def delete(self, vector_id: str) -> None:
         with self._lock, self._conn:
+            self._writes += 1
             rowid = self._rowid(str(vector_id))
             if rowid is None:
                 return
@@ -602,6 +637,7 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
 
     def delete_col(self) -> None:
         with self._lock, self._conn:
+            self._writes += 1
             self._conn.execute(f"DROP TABLE IF EXISTS {self._fts}")
             if self._vec_available:
                 self._conn.execute(f"DROP TABLE IF EXISTS {self._vec}")

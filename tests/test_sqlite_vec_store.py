@@ -283,3 +283,65 @@ def test_a_stemmed_index_is_left_alone_on_reopen(tmp_path: Path) -> None:
 
     assert "porter" in sql
     assert reopened.keyword_search("deploy", top_k=5)
+
+
+def test_a_filter_every_row_matches_searches_without_a_rowid_list(tmp_path: Path) -> None:
+    store = SqliteVecStore(
+        path=str(tmp_path / "m.db"), collection_name="c", embedding_model_dims=4
+    )
+    store.insert(
+        vectors=[[1, 0, 0, 0], [0, 1, 0, 0]],
+        payloads=[payload("one", "team"), payload("two", "team")],
+        ids=["a", "b"],
+    )
+
+    assert store._candidate_rowids({"user_id": "team"}) is None
+    results = store.search("q", [1, 0, 0, 0], top_k=2, filters={"user_id": "team"})
+    assert [r.id for r in results] == ["a", "b"]
+
+
+def test_the_rowid_cache_follows_writes_through_the_store(store: SqliteVecStore) -> None:
+    acme = {"user_id": "acme"}
+    found = store.search("q", [1, 0, 0, 0], top_k=10, filters=acme)
+    assert {r.id for r in found} == {"a", "b", "c"}
+
+    store.insert(vectors=[[1, 0, 0, 0]], payloads=[payload("new", "acme")], ids=["e"])
+    assert "e" in {r.id for r in store.search("q", [1, 0, 0, 0], top_k=10, filters=acme)}
+
+    store.update("a", payload=payload("moved", "globex"))
+    assert "a" not in {r.id for r in store.search("q", [1, 0, 0, 0], top_k=10, filters=acme)}
+
+    store.delete("c")
+    assert "c" not in {r.id for r in store.search("q", [1, 0, 0, 0], top_k=10, filters=acme)}
+
+
+def test_the_rowid_cache_follows_another_connections_writes(tmp_path: Path) -> None:
+    # A CLI run alongside the app writes to the same file; the app's cached
+    # rowids must not hide what it wrote.
+    path = str(tmp_path / "m.db")
+    app = SqliteVecStore(path=path, collection_name="c", embedding_model_dims=4)
+    app.insert(vectors=[[1, 0, 0, 0]], payloads=[payload("one", "acme")], ids=["a"])
+    app.insert(vectors=[[0, 1, 0, 0]], payloads=[payload("two", "globex")], ids=["b"])
+    acme = {"user_id": "acme"}
+    assert [r.id for r in app.search("q", [1, 0, 0, 0], top_k=10, filters=acme)] == ["a"]
+
+    cli = SqliteVecStore(path=path, collection_name="c", embedding_model_dims=4)
+    cli.insert(vectors=[[1, 0, 0, 0]], payloads=[payload("three", "acme")], ids=["c"])
+
+    assert {r.id for r in app.search("q", [1, 0, 0, 0], top_k=10, filters=acme)} == {"a", "c"}
+
+
+def test_the_numpy_path_uses_the_same_rowids(tmp_path: Path) -> None:
+    store = SqliteVecStore(
+        path=str(tmp_path / "m.db"), collection_name="c", embedding_model_dims=4
+    )
+    store._vec_available = False
+    store.insert(
+        vectors=[[1, 0, 0, 0], [1, 0, 0, 0]],
+        payloads=[payload("one", "acme"), payload("two", "globex")],
+        ids=["a", "b"],
+    )
+    acme = store.search("q", [1, 0, 0, 0], top_k=5, filters={"user_id": "acme"})
+    anyone = store.search("q", [1, 0, 0, 0], top_k=5, filters={"user_id": "*"})
+    assert [r.id for r in acme] == ["a"]
+    assert {r.id for r in anyone} == {"a", "b"}
