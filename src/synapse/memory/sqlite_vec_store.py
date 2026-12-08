@@ -9,11 +9,26 @@ This provider is one dependency with a 67 KB dylib, and it backs
 ``keyword_search`` with FTS5 — stemming both sides with SQLite's own Porter
 tokenizer — to keep parity with the pgvector store it replaces.
 
-Three tables per collection. The items table is the source of truth and holds
-the payload and the raw embedding; the ``vec0`` and FTS5 tables are indexes
-derived from it, and either can be rebuilt by replaying the items table. That
-costs one extra copy of each vector, and buys a file that opens correctly
-whether or not the interpreter can load the extension — see ``_vec_available``.
+Four tables per collection. The items table is the source of truth and holds
+the payload and the raw embedding; the ``vec0`` tables (float and int8) and the
+FTS5 table are indexes derived from it, and each can be rebuilt by replaying
+the items table. That costs extra copies of each vector, and buys a file that
+opens correctly whether or not the interpreter can load the extension — see
+``_vec_available``.
+
+A vector search scans the int8 index and rescores its best candidates with the
+float vectors from the items table. A brute-force scan of float vectors is
+bound by memory bandwidth (73k 1,024-dimension rows is 300 MB a query), so it
+neither got faster alone nor scaled past about four at once; the int8 index is
+a quarter of the bytes. On real embeddings (3,814 facts and passages, 551
+questions from a production store) rescoring twice the hits returned the exact
+top 80 every time.
+
+Reads run on a connection per thread, at most ``_READERS`` at once, so
+searches no longer queue behind one another on the writer's connection; writes
+keep the one connection and its lock. An in-memory database has no file for a
+second connection to open, so it reads through the writer's connection, under
+the lock, as before.
 
 Scores are returned as ``max(0, 1 - cosine_distance)``, the conversion the base
 class mandates and the one pgvector uses, so ``memory_hit_threshold`` keeps
@@ -30,6 +45,8 @@ import os
 import sqlite3
 import struct
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from mem0.vector_stores.base import VectorStoreBase  # type: ignore[import-untyped]
@@ -93,6 +110,17 @@ StrList = list[str]
 
 # One entry per distinct filter; a store sees about one per namespace it holds.
 _CANDIDATE_CACHE_SIZE = 512
+
+# The int8 index is asked for this many times the hits wanted, and the
+# candidates are rescored with their float vectors. 2x already returned the
+# exact top 80 on real embeddings; 4x is margin for larger and denser stores.
+_RESCORE = 4
+# sqlite-vec's largest k.
+_MAX_K = 4096
+# Reads at once, each on its own connection. Four float scans in parallel were
+# the throughput peak on a production-shaped store, and twelve were slower than
+# four; int8 scans move a quarter of the bytes but share the same bandwidth.
+_READERS = 4
 
 
 def _serialize(vector: list[float]) -> bytes:
@@ -232,6 +260,11 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
         # then goes to the KNN as a constraint to check every hit against.
         self._writes = 0
         self._candidates: dict[str, tuple[tuple[int, int], list[int] | None]] = {}
+        # Each reading thread's own connection, opened on its first read.
+        self._local = threading.local()
+        self._readers: list[sqlite3.Connection] = []
+        self._read_slots = threading.BoundedSemaphore(_READERS)
+        self._in_memory = path == ":memory:" or "mode=memory" in path
 
         parent = os.path.dirname(os.path.abspath(path))
         if parent:
@@ -243,20 +276,20 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
         # but a second process — a CLI run alongside the app — can still hold it.
         # Wait rather than failing the call.
         self._conn.execute("PRAGMA busy_timeout=5000")
-        self._vec_available = self._load_extension()
+        self._vec_available = self._load_extension(self._conn)
         self.create_col()
         self._migrate_fts_tokenizer()
 
     # -- setup -------------------------------------------------------------
 
-    def _load_extension(self) -> bool:
+    def _load_extension(self, conn: sqlite3.Connection) -> bool:
         """Load sqlite-vec, reporting whether KNN can run in SQL.
 
         Some interpreters are built without ``enable_load_extension``. That is
         a property of the machine and not something the caller can fix, so it
         degrades to the numpy path instead of raising.
         """
-        if not hasattr(self._conn, "enable_load_extension"):
+        if not hasattr(conn, "enable_load_extension"):
             logger.warning(
                 "This interpreter cannot load SQLite extensions; "
                 "sqlite-vec is unavailable and vector search will use numpy."
@@ -265,8 +298,8 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
         try:
             import sqlite_vec  # type: ignore[import-untyped]
 
-            self._conn.enable_load_extension(True)
-            sqlite_vec.load(self._conn)
+            conn.enable_load_extension(True)
+            sqlite_vec.load(conn)
             return True
         except Exception as exc:
             logger.warning(
@@ -275,7 +308,7 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
             return False
         finally:
             try:
-                self._conn.enable_load_extension(False)
+                conn.enable_load_extension(False)
             except (AttributeError, sqlite3.Error):
                 pass
 
@@ -288,8 +321,42 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
         return f'"{self.collection_name}_vec"'
 
     @property
+    def _vec_i8(self) -> str:
+        return f'"{self.collection_name}_vec_i8"'
+
+    @property
     def _fts(self) -> str:
         return f'"{self.collection_name}_fts"'
+
+    def _open_reader(self) -> sqlite3.Connection | None:
+        """A read-only connection to the file for the calling thread, or None
+        when it cannot load the extension the writer's connection loaded."""
+        conn = sqlite3.connect(self.path, check_same_thread=False)
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA query_only=1")
+        if self._vec_available and not self._load_extension(conn):
+            conn.close()
+            return None
+        with self._lock:
+            self._readers.append(conn)
+        return conn
+
+    @contextmanager
+    def _reading(self) -> Iterator[sqlite3.Connection]:
+        """A connection to read from: this thread's own, or the writer's under
+        the lock when the database is in memory or a reader could not open."""
+        if not self._in_memory:
+            with self._read_slots:
+                conn = getattr(self._local, "conn", None)
+                if conn is None and not getattr(self._local, "failed", False):
+                    conn = self._open_reader()
+                    self._local.conn = conn
+                    self._local.failed = conn is None
+                if conn is not None:
+                    yield conn
+                    return
+        with self._lock:
+            yield self._conn
 
     def create_col(self, name: str | None = None, vector_size: int | None = None,
                    distance: str | None = None) -> None:
@@ -318,10 +385,31 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
                         embedding float[{self.embedding_model_dims}] distance_metric=cosine
                     )"""
                 )
+                self._conn.execute(
+                    f"""CREATE VIRTUAL TABLE IF NOT EXISTS {self._vec_i8} USING vec0(
+                        embedding int8[{self.embedding_model_dims}]
+                    )"""
+                )
+                self._backfill_int8()
             self._conn.execute(
                 f"CREATE VIRTUAL TABLE IF NOT EXISTS {self._fts} "
                 f"USING fts5(content, tokenize='{_FTS_TOKENIZER}')"
             )
+
+    def _backfill_int8(self) -> None:
+        """Build the int8 index from the items table when it does not match it:
+        a file written before the index existed, or one another version wrote
+        to. 73k rows take under a second. Called under the lock."""
+        items = self._conn.execute(f"SELECT COUNT(*) FROM {self._items}").fetchone()[0]
+        indexed = self._conn.execute(f"SELECT COUNT(*) FROM {self._vec_i8}").fetchone()[0]
+        if items == indexed:
+            return
+        logger.info("building %s from %d stored vectors", self._vec_i8, items)
+        self._conn.execute(f"DELETE FROM {self._vec_i8}")
+        self._conn.execute(
+            f"INSERT INTO {self._vec_i8}(rowid, embedding) "
+            f"SELECT rowid, {_QUANTIZE.format(value='embedding')} FROM {self._items}"
+        )
 
     def _migrate_fts_tokenizer(self) -> None:
         """Rebuild the keyword index if it predates the stemming tokenizer.
@@ -417,6 +505,12 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
             self._conn.execute(
                 f"INSERT INTO {self._vec}(rowid, embedding) VALUES (?, ?)", (rowid, blob)
             )
+            self._conn.execute(f"DELETE FROM {self._vec_i8} WHERE rowid = ?", (rowid,))
+            self._conn.execute(
+                f"INSERT INTO {self._vec_i8}(rowid, embedding) "
+                f"VALUES (?, {_QUANTIZE.format(value='?')})",
+                (rowid, blob),
+            )
         if payload is not None:
             self._conn.execute(f"DELETE FROM {self._fts} WHERE rowid = ?", (rowid,))
             self._conn.execute(
@@ -490,6 +584,7 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
             self._conn.execute(f"DELETE FROM {self._items} WHERE rowid = ?", (rowid,))
             if self._vec_available:
                 self._conn.execute(f"DELETE FROM {self._vec} WHERE rowid = ?", (rowid,))
+                self._conn.execute(f"DELETE FROM {self._vec_i8} WHERE rowid = ?", (rowid,))
             self._conn.execute(f"DELETE FROM {self._fts} WHERE rowid = ?", (rowid,))
 
     # -- reads -------------------------------------------------------------
@@ -501,52 +596,80 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
         top_k: int = 5,
         filters: dict[str, Any] | None = None,
     ) -> SearchResults:
+        if not top_k or top_k <= 0:
+            return []
+        # The candidate rowids are cached and built on the writer's connection,
+        # so concurrent searches share one list rather than each scanning the
+        # payloads; the scan and the rescore then run on this thread's reader.
         with self._lock:
             candidates = self._candidate_rowids(filters)
-            if candidates is not None and not candidates:
-                return []
+        if candidates is not None and not candidates:
+            return []
+        with self._reading() as conn:
             if self._vec_available:
-                return self._search_vec(vectors, top_k, candidates)
-            return self._search_numpy(vectors, top_k, candidates)
+                return self._search_vec(conn, vectors, top_k, candidates)
+            return self._search_numpy(conn, vectors, top_k, candidates)
 
     def _search_vec(
-        self, vectors: list[float], top_k: int, candidates: list[int] | None
+        self,
+        conn: sqlite3.Connection,
+        vectors: list[float],
+        top_k: int,
+        candidates: list[int] | None,
     ) -> SearchResults:
-        params: list[Any] = [_serialize(vectors), top_k]
+        params: list[Any] = [_serialize(vectors), min(top_k * _RESCORE, _MAX_K)]
         restrict = ""
         if candidates is not None:
-            restrict = " AND v.rowid IN (SELECT value FROM json_each(?))"
+            restrict = " AND rowid IN (SELECT value FROM json_each(?))"
             params.append(json.dumps(candidates))
-        rows = self._conn.execute(
-            f"""SELECT i.memory_id, i.payload, v.distance
-                FROM {self._vec} v JOIN {self._items} i ON i.rowid = v.rowid
-                WHERE v.embedding MATCH ? AND k = ?{restrict}
-                ORDER BY v.distance""",
-            params,
-        ).fetchall()
-        return [
-            self._row_to_output(r[0], r[1], max(0.0, 1.0 - float(r[2]))) for r in rows
+        nearest = [
+            int(r[0])
+            for r in conn.execute(
+                f"SELECT rowid FROM {self._vec_i8} "
+                f"WHERE embedding MATCH {_QUANTIZE.format(value='?')} AND k = ?{restrict}",
+                params,
+            ).fetchall()
         ]
+        if not nearest:
+            return []
+        return self._rescore(conn, vectors, top_k, nearest)
 
     def _search_numpy(
-        self, vectors: list[float], top_k: int, candidates: list[int] | None
+        self,
+        conn: sqlite3.Connection,
+        vectors: list[float],
+        top_k: int,
+        candidates: list[int] | None,
     ) -> SearchResults:
+        if candidates is None:
+            rows = conn.execute(
+                f"SELECT memory_id, payload, embedding FROM {self._items}"
+            ).fetchall()
+            return self._ranked(vectors, top_k, rows)
+        return self._rescore(conn, vectors, top_k, candidates)
+
+    def _rescore(
+        self, conn: sqlite3.Connection, vectors: list[float], top_k: int, rowids: list[int]
+    ) -> SearchResults:
+        """The ``top_k`` of ``rowids`` by exact cosine against their float vectors,
+        scored as ``1 - cosine distance`` the way the float index scored them."""
+        rows = conn.execute(
+            f"SELECT memory_id, payload, embedding FROM {self._items} "
+            f"WHERE rowid IN (SELECT value FROM json_each(?))",
+            (json.dumps(rowids),),
+        ).fetchall()
+        return self._ranked(vectors, top_k, rows)
+
+    def _ranked(self, vectors: list[float], top_k: int, rows: list[Any]) -> SearchResults:
         import numpy as np
 
-        sql = f"SELECT memory_id, payload, embedding FROM {self._items}"
-        params: list[Any] = []
-        if candidates is not None:
-            sql += " WHERE rowid IN (SELECT value FROM json_each(?))"
-            params.append(json.dumps(candidates))
-        rows = self._conn.execute(sql, params).fetchall()
         if not rows:
             return []
-
         matrix = np.frombuffer(b"".join(r[2] for r in rows), dtype=np.float32).reshape(
             len(rows), -1
         )
         sims = _cosine_similarity(vectors, matrix)
-        order = np.argsort(-sims)[:top_k]
+        order = np.argsort(-sims, kind="stable")[:top_k]
         return [
             self._row_to_output(rows[i][0], rows[i][1], max(0.0, float(sims[i])))
             for i in order
@@ -556,10 +679,10 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
         self, query: str, top_k: int = 5, filters: dict[str, Any] | None = None
     ) -> SearchResults | None:
         try:
-            with self._lock:
-                match = _fts_query(query)
-                if not match:
-                    return []
+            match = _fts_query(query)
+            if not match:
+                return []
+            with self._reading() as conn:
                 conditions, filter_params = _build_filters(filters)
                 params: list[Any] = [match, *filter_params, top_k]
                 # The filters apply to the joined payload, not to a list of
@@ -570,7 +693,7 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
                 # FTS5 resolves MATCH and bm25() against the table name, not
                 # against a join alias, so the match runs in a subquery and the
                 # payload is joined onto its result.
-                rows = self._conn.execute(
+                rows = conn.execute(
                     f"""SELECT i.memory_id, i.payload, m.rank FROM (
                             SELECT rowid AS rid, bm25({self._fts}) AS rank
                             FROM {self._fts} WHERE {self._fts} MATCH ?
@@ -641,6 +764,7 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
             self._conn.execute(f"DROP TABLE IF EXISTS {self._fts}")
             if self._vec_available:
                 self._conn.execute(f"DROP TABLE IF EXISTS {self._vec}")
+                self._conn.execute(f"DROP TABLE IF EXISTS {self._vec_i8}")
             self._conn.execute(f"DROP TABLE IF EXISTS {self._items}")
 
     def reset(self) -> None:
@@ -649,7 +773,15 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
 
     def close(self) -> None:
         with self._lock:
+            for reader in self._readers:
+                reader.close()
+            self._readers.clear()
             self._conn.close()
+
+
+# Normalized first, so a vector of any length lands in int8's [-1, 1] range;
+# cosine ranking does not depend on length, and the rescore uses the raw vector.
+_QUANTIZE = "vec_quantize_int8(vec_normalize({value}), 'unit')"
 
 
 def _fts_query(query: str) -> str:
