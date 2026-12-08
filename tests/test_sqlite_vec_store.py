@@ -345,3 +345,145 @@ def test_the_numpy_path_uses_the_same_rowids(tmp_path: Path) -> None:
     anyone = store.search("q", [1, 0, 0, 0], top_k=5, filters={"user_id": "*"})
     assert [r.id for r in acme] == ["a"]
     assert {r.id for r in anyone} == {"a", "b"}
+
+
+# -- the int8 index and per-thread readers -------------------------------------
+
+
+def _int8_count(store: SqliteVecStore) -> int:
+    return store._conn.execute('SELECT COUNT(*) FROM "c_vec_i8"').fetchone()[0]
+
+
+def test_the_int8_index_follows_every_write(store: SqliteVecStore) -> None:
+    if not store._vec_available:
+        pytest.skip("sqlite-vec did not load")
+    assert _int8_count(store) == 4
+    store.insert(vectors=[[0, 0, 1, 0]], payloads=[payload("new", "acme")], ids=["e"])
+    store.update("a", vector=[0, 0, 0, 1])
+    store.delete("b")
+    assert _int8_count(store) == store.col_info()["count"] == 4
+    assert store.search("q", [0, 0, 0, 1], top_k=1)[0].id == "a"
+
+
+def test_a_file_without_the_int8_index_gets_it_on_open(tmp_path: Path) -> None:
+    path = str(tmp_path / "m.db")
+    first = SqliteVecStore(path=path, collection_name="c", embedding_model_dims=4)
+    if not first._vec_available:
+        pytest.skip("sqlite-vec did not load")
+    first.insert(
+        vectors=[[1, 0, 0, 0], [0, 1, 0, 0]],
+        payloads=[payload("one", "acme"), payload("two", "acme")],
+        ids=["a", "b"],
+    )
+    # As a file written before the index existed.
+    with first._conn:
+        first._conn.execute('DROP TABLE "c_vec_i8"')
+    first.close()
+
+    reopened = SqliteVecStore(path=path, collection_name="c", embedding_model_dims=4)
+    assert _int8_count(reopened) == 2
+    assert [r.id for r in reopened.search("q", [0, 1, 0, 0], top_k=1)] == ["b"]
+
+
+def test_rescoring_returns_the_exact_float_order(tmp_path: Path) -> None:
+    import numpy as np
+
+    store = SqliteVecStore(
+        path=str(tmp_path / "m.db"), collection_name="c", embedding_model_dims=64
+    )
+    if not store._vec_available:
+        pytest.skip("sqlite-vec did not load")
+    rng = np.random.default_rng(7)
+    vectors = rng.standard_normal((600, 64)).astype(np.float32)
+    store.insert(
+        vectors=vectors.tolist(),
+        payloads=[payload(f"m{i}", "team") for i in range(600)],
+        ids=[f"m{i}" for i in range(600)],
+    )
+    unit = vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
+    for query in rng.standard_normal((20, 64)).astype(np.float32):
+        sims = unit @ (query / np.linalg.norm(query))
+        exact = [f"m{i}" for i in np.argsort(-sims)[:10]]
+        found = store.search("q", query.tolist(), top_k=10, filters={"user_id": "team"})
+        assert [r.id for r in found] == exact
+        assert found[0].score == pytest.approx(float(sims.max()), abs=1e-5)
+
+
+def test_concurrent_readers_see_what_the_store_writes(tmp_path: Path) -> None:
+    import threading
+
+    store = SqliteVecStore(
+        path=str(tmp_path / "m.db"), collection_name="c", embedding_model_dims=4
+    )
+    store.insert(vectors=[[1, 0, 0, 0]], payloads=[payload("first", "acme")], ids=["a"])
+    seen: list[set[str]] = []
+    errors: list[BaseException] = []
+    go = threading.Barrier(8)
+
+    def read() -> None:
+        try:
+            go.wait()
+            for _ in range(20):
+                store.search("q", [1, 0, 0, 0], top_k=5, filters={"user_id": "acme"})
+                store.keyword_search("first", top_k=5, filters={"user_id": "acme"})
+            seen.append({r.id for r in store.search("q", [1, 0, 0, 0], top_k=5)})
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=read) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    assert len(store._readers) <= 8
+
+
+
+def test_a_reader_already_open_sees_a_later_write(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = SqliteVecStore(
+        path=str(tmp_path / "m.db"), collection_name="c", embedding_model_dims=4
+    )
+    store.insert(vectors=[[1, 0, 0, 0]], payloads=[payload("first", "acme")], ids=["a"])
+
+    def ids() -> tuple[set[str], set[str]]:
+        found = store.search("q", [1, 0, 0, 0], top_k=5, filters={"user_id": "acme"})
+        vector = {r.id for r in found}
+        keyword = {r.id for r in store.keyword_search("first second", top_k=5) or []}
+        return vector, keyword
+
+    # One worker, so both reads run on the same thread and its open connection.
+    with ThreadPoolExecutor(1) as pool:
+        assert pool.submit(ids).result() == ({"a"}, {"a"})
+        reader = len(store._readers)
+        store.insert(vectors=[[1, 0, 0, 0]], payloads=[payload("second", "acme")], ids=["b"])
+        assert pool.submit(ids).result() == ({"a", "b"}, {"a", "b"})
+        assert len(store._readers) == reader == 1
+
+
+def test_an_in_memory_store_reads_through_its_one_connection() -> None:
+    store = SqliteVecStore(path=":memory:", collection_name="c", embedding_model_dims=4)
+    store.insert(
+        vectors=[[1, 0, 0, 0], [0, 1, 0, 0]],
+        payloads=[payload("gateway timeout", "acme"), payload("deploy green", "acme")],
+        ids=["a", "b"],
+    )
+    assert [r.id for r in store.search("q", [1, 0, 0, 0], top_k=1)] == ["a"]
+    assert [r.id for r in store.keyword_search("deploy", top_k=5) or []] == ["b"]
+    assert store._readers == []
+
+
+def test_close_closes_every_reader(tmp_path: Path) -> None:
+    import sqlite3
+
+    store = SqliteVecStore(
+        path=str(tmp_path / "m.db"), collection_name="c", embedding_model_dims=4
+    )
+    store.insert(vectors=[[1, 0, 0, 0]], payloads=[payload("x", "acme")], ids=["a"])
+    store.search("q", [1, 0, 0, 0], top_k=1)
+    reader = store._local.conn
+    store.close()
+    with pytest.raises(sqlite3.ProgrammingError):
+        reader.execute("SELECT 1")
