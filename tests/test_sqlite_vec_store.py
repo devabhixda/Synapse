@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from synapse.memory import sqlite_vec_store
 from synapse.memory.sqlite_vec_store import SqliteVecStore
 
 
@@ -347,7 +348,7 @@ def test_the_numpy_path_uses_the_same_rowids(tmp_path: Path) -> None:
     assert {r.id for r in anyone} == {"a", "b"}
 
 
-# -- the int8 index and per-thread readers -------------------------------------
+# -- the int8 index and the pool of readers ------------------------------------
 
 
 def _int8_count(store: SqliteVecStore) -> int:
@@ -436,7 +437,43 @@ def test_concurrent_readers_see_what_the_store_writes(tmp_path: Path) -> None:
     for t in threads:
         t.join()
     assert not errors
-    assert len(store._readers) <= 8
+    assert 1 <= len(store._readers) <= sqlite_vec_store._READERS
+    assert sorted(map(id, store._idle)) == sorted(map(id, store._readers))
+
+
+def test_threads_that_come_and_go_share_the_same_readers(tmp_path: Path) -> None:
+    """Mem0 starts a new thread pool for the entity lookups of every search. A
+    connection kept for each thread that ever read was never closed, so a store
+    searched all day held thousands of them."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = SqliteVecStore(
+        path=str(tmp_path / "m.db"), collection_name="c", embedding_model_dims=4
+    )
+    store.insert(vectors=[[1, 0, 0, 0]], payloads=[payload("first", "acme")], ids=["a"])
+
+    def lookup(_: int) -> set[str]:
+        found = store.search("q", [1, 0, 0, 0], top_k=5, filters={"user_id": "acme"})
+        store.keyword_search("first", top_k=5, filters={"user_id": "acme"})
+        return {r.id for r in found}
+
+    for _ in range(50):
+        with ThreadPoolExecutor(max_workers=4) as pool:  # new threads each time
+            assert list(pool.map(lookup, range(8))) == [{"a"}] * 8
+    assert len(store._readers) <= sqlite_vec_store._READERS
+    assert sorted(map(id, store._idle)) == sorted(map(id, store._readers))
+
+
+def test_a_read_that_raises_hands_its_reader_back(tmp_path: Path) -> None:
+    store = SqliteVecStore(
+        path=str(tmp_path / "m.db"), collection_name="c", embedding_model_dims=4
+    )
+    store.insert(vectors=[[1, 0, 0, 0]], payloads=[payload("first", "acme")], ids=["a"])
+    with pytest.raises(RuntimeError), store._reading():
+        raise RuntimeError("the read failed")
+    assert len(store._readers) == len(store._idle) == 1
+    assert [r.id for r in store.search("q", [1, 0, 0, 0], top_k=1)] == ["a"]
+    assert len(store._readers) == 1
 
 
 
@@ -454,7 +491,7 @@ def test_a_reader_already_open_sees_a_later_write(tmp_path: Path) -> None:
         keyword = {r.id for r in store.keyword_search("first second", top_k=5) or []}
         return vector, keyword
 
-    # One worker, so both reads run on the same thread and its open connection.
+    # One read at a time, so both run on the same open connection.
     with ThreadPoolExecutor(1) as pool:
         assert pool.submit(ids).result() == ({"a"}, {"a"})
         reader = len(store._readers)
@@ -483,7 +520,7 @@ def test_close_closes_every_reader(tmp_path: Path) -> None:
     )
     store.insert(vectors=[[1, 0, 0, 0]], payloads=[payload("x", "acme")], ids=["a"])
     store.search("q", [1, 0, 0, 0], top_k=1)
-    reader = store._local.conn
+    (reader,) = store._readers
     store.close()
     with pytest.raises(sqlite3.ProgrammingError):
         reader.execute("SELECT 1")

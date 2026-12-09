@@ -24,11 +24,14 @@ a quarter of the bytes. On real embeddings (3,814 facts and passages, 551
 questions from a production store) rescoring twice the hits returned the exact
 top 80 every time.
 
-Reads run on a connection per thread, at most ``_READERS`` at once, so
-searches no longer queue behind one another on the writer's connection; writes
-keep the one connection and its lock. An in-memory database has no file for a
-second connection to open, so it reads through the writer's connection, under
-the lock, as before.
+Reads run on a small pool of read-only connections, at most ``_READERS`` of
+them and so at most that many reads at once, so searches no longer queue behind
+one another on the writer's connection; writes keep the one connection and its
+lock. The pool is shared by whichever threads read: a connection belongs to a
+read, not to a thread, so a caller that starts new threads for every search
+(Mem0 does, for its entity lookups) opens no more than ``_READERS`` however
+long it runs. An in-memory database has no file for a second connection to
+open, so it reads through the writer's connection, under the lock, as before.
 
 Scores are returned as ``max(0, 1 - cosine_distance)``, the conversion the base
 class mandates and the one pgvector uses, so ``memory_hit_threshold`` keeps
@@ -260,9 +263,12 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
         # then goes to the KNN as a constraint to check every hit against.
         self._writes = 0
         self._candidates: dict[str, tuple[tuple[int, int], list[int] | None]] = {}
-        # Each reading thread's own connection, opened on its first read.
-        self._local = threading.local()
+        # The read connections: every one opened (``_readers``), and those no
+        # read is using (``_idle``). A read takes a slot, then an idle
+        # connection or a new one, so there are never more than ``_READERS``.
         self._readers: list[sqlite3.Connection] = []
+        self._idle: list[sqlite3.Connection] = []
+        self._reader_failed = False
         self._read_slots = threading.BoundedSemaphore(_READERS)
         self._in_memory = path == ":memory:" or "mode=memory" in path
 
@@ -329,8 +335,8 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
         return f'"{self.collection_name}_fts"'
 
     def _open_reader(self) -> sqlite3.Connection | None:
-        """A read-only connection to the file for the calling thread, or None
-        when it cannot load the extension the writer's connection loaded."""
+        """A new read-only connection to the file, or None when it cannot load
+        the extension the writer's connection loaded."""
         conn = sqlite3.connect(self.path, check_same_thread=False)
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA query_only=1")
@@ -341,19 +347,38 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
             self._readers.append(conn)
         return conn
 
+    def _take_reader(self) -> sqlite3.Connection | None:
+        """An idle read connection, or a new one; None when one cannot open.
+
+        Called holding a read slot, so with none idle fewer than ``_READERS``
+        are open and one more may be.
+        """
+        with self._lock:
+            if self._idle:
+                return self._idle.pop()
+            if self._reader_failed:
+                return None
+        conn = self._open_reader()
+        if conn is None:
+            self._reader_failed = True
+        return conn
+
     @contextmanager
     def _reading(self) -> Iterator[sqlite3.Connection]:
-        """A connection to read from: this thread's own, or the writer's under
-        the lock when the database is in memory or a reader could not open."""
+        """A connection to read from: one of the pool's, handed back when the
+        read is done, or the writer's under the lock when the database is in
+        memory or a reader could not open."""
         if not self._in_memory:
             with self._read_slots:
-                conn = getattr(self._local, "conn", None)
-                if conn is None and not getattr(self._local, "failed", False):
-                    conn = self._open_reader()
-                    self._local.conn = conn
-                    self._local.failed = conn is None
+                conn = self._take_reader()
                 if conn is not None:
-                    yield conn
+                    try:
+                        yield conn
+                    finally:
+                        with self._lock:
+                            # Not handed back to a store closed meanwhile.
+                            if conn in self._readers:
+                                self._idle.append(conn)
                     return
         with self._lock:
             yield self._conn
@@ -776,6 +801,7 @@ class SqliteVecStore(VectorStoreBase):  # type: ignore[misc]
             for reader in self._readers:
                 reader.close()
             self._readers.clear()
+            self._idle.clear()
             self._conn.close()
 
 
